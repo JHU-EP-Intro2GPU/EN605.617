@@ -31,6 +31,12 @@
 #     A configuration's stdin lines are fed to the script; a configuration
 #     without stdin gets an empty input, so the script sees end-of-file
 #     instead of waiting on the terminal.
+#     A configuration's environment is shaped by its "env" block (and the
+#     module's / file's): "required" variables must already be set in the
+#     environment this script was started in, "default" ones are set only
+#     when missing, and "override" ones are set for that one execution only.
+#     A configuration whose required variables are missing is not executed
+#     and counts as failed; the remaining configurations still run.
 #
 #   - If run inside a folder that is NOT itself a git project (i.e. a
 #     folder that contains a collection of git project subfolders), it
@@ -124,7 +130,7 @@ usage() {
 Usage: run_assignments.sh [-m|--module NAME] [config_file.yaml] [project_dir]
 
   -m, --module NAME   Run the module NAME from the config file (--module=NAME also works).
-                      Without it, the module named after the project folder is used.
+                      Without it, the module named "current" is used.
   config_file.yaml    Defaults to assignment_config.yaml.
   project_dir         Run in this project instead of the current directory.
   -t, --timeout MIN   Time limit for each project in a collection run, in whole
@@ -164,6 +170,13 @@ do_git_reset_pull() {
     fi
 }
 
+# Joins its arguments with ", " (environment variable names never contain commas).
+join_names() {
+    local IFS=,
+    local joined="$*"
+    echo "${joined//,/, }"
+}
+
 # ----------------------------------------------------------------------------
 # Run a single execution of a stage (one build or run configuration)
 #   $1 = stage label ("BUILD" / "RUN")
@@ -173,6 +186,8 @@ do_git_reset_pull() {
 #   $5 = total number of configurations for this stage (e.g. "3")
 #   $6 = file holding this configuration's stdin lines ("" or an empty
 #        file means no input: the script gets /dev/null)
+#   $7 = file holding this configuration's environment, as NUL-separated
+#        MODE NAME VALUE triples ("" or an empty file means none)
 #   $@ (remaining) = args to pass to the script for this configuration
 # Returns 0 on success, non-zero on failure. Never aborts the caller —
 # each configuration is independent, so the caller is expected to keep
@@ -186,7 +201,8 @@ run_stage() {
     local cfg_index="$4"
     local cfg_total="$5"
     local stdin_file="$6"
-    shift 6
+    local env_file="$7"
+    shift 7
     local args=("$@")
 
     local label="$stage_name"
@@ -201,7 +217,62 @@ run_stage() {
         return 2
     fi
 
+    # Environment for this execution. The triples were merged across the
+    # top-level, module and configuration levels by yaml_helper.py. "required"
+    # and "default" are judged against the environment this script was started
+    # in (printenv), not against its own shell variables, so a name that
+    # happens to match one of them (MODULE, RED, ...) cannot fool the check.
+    local env_items=() env_assign=()
+    local env_found=() env_default_set=() env_default_kept=() env_overridden=() env_missing=()
+    if [ -n "$env_file" ] && [ -s "$env_file" ]; then
+        readarray -d '' env_items < "$env_file"
+    fi
+    local k env_mode env_name env_value
+    for (( k=0; k+2<${#env_items[@]}; k+=3 )); do
+        env_mode="${env_items[k]}"
+        env_name="${env_items[k+1]}"
+        env_value="${env_items[k+2]}"
+        case "$env_mode" in
+            required)
+                if [ -n "$(printenv "$env_name" 2>/dev/null)" ]; then
+                    env_found+=("$env_name")
+                else
+                    env_missing+=("$env_name")
+                fi
+                ;;
+            default)
+                if printenv "$env_name" >/dev/null 2>&1; then
+                    env_default_kept+=("$env_name")
+                else
+                    env_default_set+=("$env_name")
+                    env_assign+=("${env_name}=${env_value}")
+                fi
+                ;;
+            override)
+                env_overridden+=("$env_name")
+                env_assign+=("${env_name}=${env_value}")
+                ;;
+        esac
+    done
+
+    if [ "${#env_missing[@]}" -gt 0 ]; then
+        log_error "${label} FAILED — not executed: required environment variable(s) not set (or empty): $(join_names "${env_missing[@]}")"
+        return 2
+    fi
+
     log_header "${label}: executing ${script_name} ${args[*]:-}"
+
+    # Names only, never values: values may be secrets, and unlike stdin lines
+    # they usually are.
+    local env_parts=() env_summary
+    [ "${#env_found[@]}" -gt 0 ] && env_parts+=("required, found: $(join_names "${env_found[@]}")")
+    [ "${#env_default_set[@]}" -gt 0 ] && env_parts+=("default applied: $(join_names "${env_default_set[@]}")")
+    [ "${#env_default_kept[@]}" -gt 0 ] && env_parts+=("already set, default not used: $(join_names "${env_default_kept[@]}")")
+    [ "${#env_overridden[@]}" -gt 0 ] && env_parts+=("overridden for this run: $(join_names "${env_overridden[@]}")")
+    if [ "${#env_parts[@]}" -gt 0 ]; then
+        env_summary="$(printf '%s; ' "${env_parts[@]}")"
+        log_info "${label}: environment — ${env_summary%; }"
+    fi
 
     # Standard input for the script. Lines are fed from the configured stdin
     # file; with no stdin the script reads /dev/null (end-of-file), so a
@@ -219,7 +290,9 @@ run_stage() {
     local tmp_out
     tmp_out="$(mktemp)"
 
-    ( cd "$work_dir" && bash "./${script_name}" "${args[@]}" ) < "$stdin_src" > "$tmp_out" 2>&1
+    # `env` sets the variables for this one child process only: the runner's
+    # own environment is untouched, so nothing leaks into the next configuration.
+    ( cd "$work_dir" && env "${env_assign[@]}" bash "./${script_name}" "${args[@]}" ) < "$stdin_src" > "$tmp_out" 2>&1
     local status=$?
 
     local content
@@ -313,11 +386,18 @@ run_all_configs_for_stage() {
             printf '%s\n' "${stdin_items[@]}" > "$stdin_file"
         fi
 
+        # Environment for configuration i, already merged across the top-level,
+        # module and configuration levels: NUL-separated MODE NAME VALUE
+        # triples. Also kept in a file, so empty values and newlines survive.
+        local env_file
+        env_file="$(mktemp)"
+        "${PY_RUNNER[@]}" "$HELPER" "$config_file" "$section" "${MODULE_ARGS[@]}" --env-index "$i" > "$env_file"
+
         if run_stage "$stage_name" "$script_name" "$work_dir" "$((i + 1))" "$STAGE_TOTAL" \
-                "$stdin_file" "${args[@]}"; then
+                "$stdin_file" "$env_file" "${args[@]}"; then
             STAGE_PASSED=$((STAGE_PASSED + 1))
         fi
-        rm -f "$stdin_file"
+        rm -f "$stdin_file" "$env_file"
         # Deliberately no early exit here: each configuration is
         # independent, so a failure never stops the remaining ones.
     done

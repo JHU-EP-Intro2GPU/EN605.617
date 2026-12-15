@@ -67,8 +67,33 @@
 #           input, so a prompt fails with end-of-file rather than hanging.
 #   args:   a list of positional values, appended after any flags. Use it
 #           to pass positional values and stdin in the same configuration.
+#   env:    environment variables for this one configuration. See
+#           "Environment variables" below.
 #   anything else: a flag, as described above.
-#   "stdin" and "args" are reserved, so a flag cannot use either name.
+#   "stdin", "args" and "env" are reserved, so a flag cannot use any of them.
+#
+# ---------------------------------------------------------------------------
+# Environment variables ("env"):
+#   An env block has three optional parts:
+#
+#     env:
+#       required: [API_KEY]      # must already be set, and non-empty, in the
+#                                # environment run_assignments.sh was started in
+#       default:                 # set only if the variable is not set at all
+#         LOG_LEVEL: info
+#       override:                # always set, for that one execution only
+#         CC: clang
+#
+#   Where it can go (the most specific level wins, entry by entry):
+#     - the top of the file (beside "modules:"): every configuration
+#     - inside a module: every configuration of that module, build and run
+#     - inside a dictionary configuration: just that execution
+#
+#   If a "required" variable is missing, that configuration is NOT executed
+#   and counts as failed; the others still run. Values are never written to
+#   the log, only names. Override values exist only for that execution: the
+#   runner's own environment, and the next configuration's, are unchanged.
+#   A flat list (form 2) cannot carry env; use form 1 or 3.
 #
 # ---------------------------------------------------------------------------
 
@@ -77,13 +102,23 @@ modules:
   # and run.sh live in src/, so folder says so.
   - name: current
     folder: src
+    # Environment shared by every build and run configuration in this module.
+    # LOG_LEVEL is set to "info" only when it is not already set. To insist on
+    # a variable instead, add:  required: [API_KEY]
+    env:
+      default:
+        LOG_LEVEL: info
     build:
       # config 1 (dict form) -> ./build.sh --target debug --verbose true
       - target: debug
         verbose: true
       # config 2 (dict form) -> ./build.sh --target release -O 2
+      # with CFLAGS forced to -O2 for this execution only
       - target: release
         O: 2
+        env:
+          override:
+            CFLAGS: -O2
       # config 3 (list form, wrapped so it's unambiguous as its own config)
       # -> ./build.sh --lint-only
       - [--lint-only]

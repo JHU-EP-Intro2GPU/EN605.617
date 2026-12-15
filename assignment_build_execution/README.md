@@ -1,11 +1,13 @@
 # Assignment Runner
 
 A small toolkit that runs a project's `build.sh` and/or `run.sh` using
-arguments and input described in a YAML config file (`assignment_config.yaml`).
+arguments, input and environment variables described in a YAML config file
+(`assignment_config.yaml`).
 It works on a single git project, or on a folder containing many git
 projects at once. It produces live colored terminal output and plain-text
 log files. Scripts that ask for input can be driven by supplying the
-answers in the config.
+answers in the config, and each run can require, default or override the
+environment variables it needs.
 
 ## Files
 
@@ -100,8 +102,10 @@ called `tools` does not use the `tools` module by default; name a module
 A file with only one module is still a module list, so name that one `current`
 or pass `-m` to select it.
 
-Modules cannot be mixed with top-level keys. A file must use either `modules`,
-or the single-configuration shape below, not both. Module names must be unique.
+Modules cannot be mixed with top-level `folder`, `build` or `run`. A file must
+use either `modules`, or the single-configuration shape below, not both. The one
+top-level key allowed beside `modules` is `env`, shared by every module (see
+"Environment variables"). Module names must be unique.
 `-m` on a file without a `modules` key is an error.
 
 ### Single configuration (no `modules` key)
@@ -171,15 +175,18 @@ run:
 |--------------|----------------------------------------------------------------------------|
 | `stdin`      | Input for the script, one line per value (see below).                      |
 | `args`       | A list of positional values, appended after any flags.                     |
+| `env`        | Environment variables for the script (see "Environment variables").        |
 | anything else | A flag. A 1-character key becomes `-k value`; a longer key becomes `--key value`. `true`/`false` are written lowercase. |
 
-`stdin` and `args` are reserved, so a flag with either name can't be written
-in dictionary form. A flag value that is a list is not supported; write the
-values as separate flags or as `args`.
+`stdin`, `args` and `env` are reserved, so a flag with any of those names can't
+be written in dictionary form. (Earlier versions treated `env` as an ordinary
+flag name. A configuration that relied on `--env` can pass it through `args`
+instead: `args: [--env, value]`.) A flag value that is a list is not supported;
+write the values as separate flags or as `args`.
 
 Because form (2) has no room for keys, a configuration that needs both
-positional values and input must use form (1) with an `args` key, as in
-`- args: [input.txt]` plus `stdin: [...]` above.
+positional values and input (or an `env` block) must use form (1) with an `args`
+key, as in `- args: [input.txt]` plus `stdin: [...]` above.
 
 ## Input for scripts that ask questions
 
@@ -209,6 +216,90 @@ run:
 - Output from an interactive script appears in the log after the script
   finishes, not as it runs (as for every script).
 
+## Environment variables
+
+A script can depend on environment variables: API keys it must be given, tunables
+that should have a sensible default, or settings you want to force for one run.
+An `env` block says which, and has three optional parts:
+
+```yaml
+env:
+  required: [API_KEY, DB_URL]    # must already be set in the environment
+  default:                        # set only if the variable is not set
+    LOG_LEVEL: info
+  override:                       # always set, for this one execution only
+    CC: clang
+```
+
+| Part       | What happens                                                                 |
+|------------|------------------------------------------------------------------------------|
+| `required` | Each name must be provided by the environment the runner was started in, and be non-empty. If any is missing or empty, **that configuration is not executed and counts as failed**; the rest still run. The error lists every missing name at once. A single name may be written as a plain string. |
+| `default`  | Each variable is set to the given value only if it does not exist. A variable that exists keeps its value, even when that value is empty. |
+| `override` | Each variable is set to the given value, replacing any existing one, **for that one execution only**. |
+
+### Where an `env` block goes
+
+There are three levels, and each applies to every configuration beneath it:
+
+```yaml
+env:                              # top of the file: every configuration, in every module
+  required: [API_KEY]
+
+modules:
+  - name: current
+    folder: src
+    env:                          # a module: every build and run configuration in it
+      default: {LOG_LEVEL: info}
+    run:
+      - args: [quick]             # gets both blocks above
+      - args: [thorough]
+        env:                      # one configuration: just this execution
+          override: {LOG_LEVEL: debug}
+```
+
+In a single-configuration file (no `modules`), the top-level block is the
+shared one. A flat-list configuration (form 2) can't carry `env`; use a dictionary.
+
+When a variable is named at more than one level, the **most specific level wins,
+entry by entry** (configuration, then module, then top of file). The winning
+entry replaces the others whole, mode included. A configuration can therefore
+waive a shared `required` by giving that variable a `default`, or force a value
+a module only defaults. Naming the same variable twice inside one `env` block
+(for example under both `required` and `default`) is an error, not a guess.
+
+### Details
+
+- **"The environment" means the runner's exported environment.**
+  `API_KEY=secret ./run_assignments.sh` and `export API_KEY=secret` both work. A
+  plain shell variable that was never exported is not seen. In collection mode
+  every project inherits the environment of the parent run, so one exported
+  variable serves them all.
+- **Overrides are temporary.** The variables exist only in the process running
+  that one script. The runner's environment is not modified, and nothing carries
+  over from one configuration to the next: a configuration without the override
+  sees the original value again.
+- **Values are never logged, only names.** Unlike `stdin` lines, which are echoed
+  into the log, environment values are often secrets, so the log records which
+  variables were required, defaulted or overridden and leaves the values out. The
+  values still live in your YAML file, so keep real secrets in the environment
+  and use `required` for them.
+- Names use letters, digits and underscores and may not start with a digit.
+  Values must be plain: `null` becomes an empty string, `true`/`false` are written
+  in lowercase, and a list or mapping is rejected.
+- Unknown keys inside `env` (a typo such as `defaults`) are rejected rather than
+  ignored. A malformed block in a configuration is reported and that section is
+  skipped, as for any other malformed section. A malformed top-level or module
+  block stops both sections, since it applies to both.
+
+The log shows what was applied, by name:
+
+```
+🚀 RUN [2/4]: executing run.sh overriding
+ℹ️  RUN [2/4]: environment — required, found: API_KEY; overridden for this run: LOG_LEVEL, CC
+❌ RUN [3/4] FAILED — not executed: required environment variable(s) not set (or empty): TOKEN
+🚀 RUN [4/4]: executing run.sh after-failure
+```
+
 ## Usage
 
 ### Single project
@@ -233,9 +324,17 @@ This will:
 
 1. Choose the module (see "Modules" above). If it can't be chosen, the error
    names the modules that are available, and nothing is pulled or run.
-2. Check the current git branch; if it's `main` or `master`, run
-   `git pull` (otherwise it warns and skips the pull — it will not pull
-   on a feature branch).
+2. Update the checkout, but only if it needs it. The script runs `git fetch`
+   (which only updates remote-tracking refs, never your files) and compares
+   `HEAD` with the branch's upstream:
+   - **Already on the latest commit** (equal to the upstream, or ahead of it with
+     unpushed commits): nothing is reset or pulled. Generated files and local edits
+     stay, so the script can be run again without losing them.
+   - **The upstream has commits `HEAD` lacks** (behind, or diverged): `git reset
+     --hard`, then `git pull` if the branch is `main` or `master`. On any other
+     branch the pull is skipped with a warning.
+   - **Can't tell** (no upstream, detached HEAD, or the fetch failed): a warning,
+     and nothing is reset or pulled.
 3. Run every configuration in `build` (if a `build` section exists in
    the module), one after another.
 4. Run every configuration in `run` (if a `run` section exists in the
@@ -292,7 +391,7 @@ Each project gets a time limit. The default is **10 minutes**, and `-t` /
 
 A project that is still running at its limit is stopped, together with the
 build and run scripts it started, and is recorded as `TIMED OUT`. The next
-project then starts. The limit covers the whole project pass (git pull, build,
+project then starts. The limit covers the whole project pass (git update check, build,
 and run). It applies only to collection runs: a single-project run ignores `-t`
 and says so.
 
@@ -322,7 +421,7 @@ configurations to run.
 | 🚀 blue/bold        | Section header                             |
 | ℹ️ blue             | Informational message (including the stdin lines supplied to a script) |
 | ✅ green            | Success                                    |
-| ⚠️ yellow           | Warning (missing config, skipped git pull, non-fatal git pull failure) |
+| ⚠️ yellow           | Warning (missing config, git state unknown, skipped git pull, non-fatal git pull failure) |
 | ❌ red              | Error / failure                            |
 | **BOLD CAPS red**   | Captured output of a failed build/run stage |
 
@@ -347,23 +446,43 @@ actually executed. It covers:
 - a failing configuration in the middle of a list, with the rest still running;
 - a build failure not blocking the run stage, and a missing `run.sh`;
 - empty and absent sections, custom `folder`, missing config files;
-- git pull on `main` (failure is a warning) and on a feature branch (skipped);
+- the git update check, using real clones of real bare remotes: an up-to-date
+  checkout keeps its generated files and hand edits across repeated runs; a checkout
+  behind its upstream is reset and pulled (and then left alone on the next run);
+  ahead of the upstream, diverged (a failing pull stays a warning), no upstream, an
+  unreachable remote, a detached HEAD, a feature branch up to date and behind (reset,
+  pull skipped), and collection mode with one fresh and one stale project;
 - the project-directory argument, collection mode with a mix of projects, and the
   example projects in `examples/`;
 - module selection: `-m` / `--module=` / missing value, the `current` default and
   its absence, unknown modules, `-m` on a legacy file, modules mixed with top-level
   keys, duplicate or unnamed modules, `-m` forwarded to each project in collection
   mode, and the `examples/multi-module` project;
-- `yaml_helper.py` output and exit codes directly, and rejection of invalid
-  configurations (mixed lists, non-list `args`, mapping-valued `stdin`).
+- environment variables (`env`): override is temporary and doesn't leak into the
+  next configuration, default applies only when the variable doesn't exist, required
+  fails just that configuration (and counts in `n/m`), required is judged on the real
+  environment rather than the runner's shell variables, the three levels merge by
+  specificity (and a more specific entry can waive a `required`), values with
+  quotes/`$`/newlines arrive intact and never reach the log, build and run get their
+  own env, invalid blocks are rejected, and collection mode;
+- `yaml_helper.py` output and exit codes directly (including `--env-index` and the
+  rejection of invalid `env` blocks), and rejection of invalid configurations (mixed
+  lists, non-list `args`, mapping-valued `stdin`).
 
 If `uv` is installed, the suite runs twice: once using `uv run`, and again with
 `uv` removed from `PATH` to exercise the python3 fallback. If `uv` is installed
 but can't provide PyYAML (for example, no network access), the suite says so
 explicitly and runs only the python3 path, so the uv path is then **not** tested.
 
-Last verified: 77/77 checks on the python3 path. The uv path was not exercised
-in that run because the sandbox had no PyPI access.
+Last verified (after the `env` and git-update changes): 250 checks passed on the
+python3 path. The 15 checks in the three tests that copy from `examples/`
+(`test_example_greeter`, `test_example_build_matrix`, `test_example_multi_module`)
+could not run in that sandbox because `examples/` was not available there; they
+passed before these changes and nothing they exercise was touched, but run the whole
+suite where `examples/` exists. The uv path was not exercised (no PyPI access), and
+neither was the zsh path (zsh wasn't installed). The new `env` and git-update tests
+were also checked by deliberately breaking the implementation ten ways (five each) and
+confirming each break fails at least one of them.
 
 ## Examples
 
@@ -391,9 +510,20 @@ See `examples/README.md`. Briefly:
   `stdin` and will wait for a keyboard, which the runner doesn't provide.
 - Collection mode only looks one level deep (immediate subfolders with
   `.git`); it does not recurse into nested collections.
-- `git pull` is intentionally skipped on any branch other than `main`/
-  `master`, and a failed pull (e.g. no upstream configured) is a warning,
-  not a fatal error — the build/run stages still proceed.
+- `git reset --hard` runs only when the upstream has commits the checkout lacks.
+  It throws away uncommitted changes to tracked files, which includes anything a
+  previous build or run generated there, so a checkout that is already on the latest
+  commit is deliberately left alone. Untracked and ignored files are never touched
+  by a reset in any case.
+- The update check runs `git fetch` on every run, so it needs the remote to be
+  reachable (and any credentials to work without a prompt). If the fetch fails the
+  run goes on with a warning, with nothing reset.
+- `git pull` is intentionally skipped on any branch other than `main`/`master`, and
+  a failed pull (for example a diverged history that needs a merge) is a warning, not
+  a fatal error: the build/run stages still proceed. Because the pull is skipped on
+  other branches, a feature branch that is behind its upstream never catches up and so
+  is reset on every run; keep generated files you care about out of tracked paths
+  there.
 - A `build`/`run` list mixing bare scalars with dicts/lists (ambiguous
   between "one execution, positional args" and "multiple executions")
   is rejected with an error rather than guessed at — wrap positional
@@ -405,5 +535,12 @@ See `examples/README.md`. Briefly:
   error, and so is `-m` on a file without a `modules` key.
 - A module's `folder` defaults to its `name`. A module named `current` therefore
   needs an explicit `folder` if its scripts are not in a folder called `current`.
+- A `required` variable that is missing fails only the configuration that needs it.
+  If it is declared at the top of the file or in a module, every configuration
+  beneath it fails the same way, which is usually what you want, but it does mean a
+  forgotten `export` shows up as every execution failing at once.
+- `required` treats an empty value as missing; `default` treats an empty value as
+  existing (the variable is set, so it is left alone). Use `override` to force a
+  value over an empty one.
 - Boolean flag values are written as lowercase `true` / `false`, matching the
   YAML and the examples above. Earlier versions wrote Python's `True` / `False`.
