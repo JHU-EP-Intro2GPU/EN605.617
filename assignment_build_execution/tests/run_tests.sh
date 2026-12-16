@@ -325,36 +325,249 @@ test_missing_config_is_a_warning() {
     assert_eq "status records no config" "$(status_val "$p" HAD_CONFIG)" "0"
 }
 
-test_git_pull_on_main_failure_is_only_a_warning() {
-    local p="$WORK/pull_main"
-    make_project "$p"
-    record_script "$p/src/build.sh"
-    write_file "$p/assignment_config.yaml" <<'YAML'
+# ----------------------------------------------------------------------------
+# Tests: git update check. The checkout is fetched and compared with its
+# upstream; git reset --hard (and, on main/master, git pull) runs only when the
+# upstream has commits the checkout lacks. A checkout already on the latest
+# commit keeps its generated files, so the runner can be run again safely.
+# ----------------------------------------------------------------------------
+
+# A real clone of a real (bare) remote, on branch main. src/run.sh appends one
+# line to src/gen.txt, a TRACKED file standing in for a generated artifact: a
+# reset reverts it, so its line count shows whether a reset happened. notes.txt
+# is a second tracked file for hand edits. The bare remote and the seed repo
+# live in $WORK/remotes, outside any collection folder, so a collection run
+# does not mistake them for projects.
+make_remote_project() {    # make_remote_project <dir>
+    local dir="$1" name seed bare
+    name="$(basename "$1")"
+    seed="$WORK/remotes/$name.seed"
+    bare="$WORK/remotes/$name.git"
+    mkdir -p "$seed/src"
+    write_script "$seed/src/run.sh" <<'SH'
+#!/usr/bin/env bash
+echo run >> gen.txt
+SH
+    : > "$seed/src/gen.txt"
+    echo v1 > "$seed/notes.txt"
+    git -C "$seed" init -q
+    git -C "$seed" symbolic-ref HEAD refs/heads/main
+    git -C "$seed" add -A
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m initial
+    git init -q --bare "$bare"
+    git -C "$bare" symbolic-ref HEAD refs/heads/main
+    git -C "$seed" remote add origin "$bare"
+    git -C "$seed" push -q origin main
+    git clone -q "$bare" "$dir"
+    git -C "$dir" config user.name test
+    git -C "$dir" config user.email test@example.com
+    git -C "$dir" config pull.rebase false
+    write_file "$dir/assignment_config.yaml" <<'YAML'
 folder: src
-build:
-  - {target: a}
+run:
+  - x
 YAML
+}
+
+# Another clone adds <file> and pushes it, so <dir> is now behind its upstream.
+push_upstream_file() {     # push_upstream_file <dir> <file>
+    local name other
+    name="$(basename "$1")"
+    other="$WORK/remotes/$name.other.$2"
+    git clone -q "$WORK/remotes/$name.git" "$other"
+    echo new > "$other/$2"
+    git -C "$other" add -A
+    git -C "$other" -c user.name=test -c user.email=test@example.com commit -q -m "upstream adds $2"
+    git -C "$other" push -q origin main
+}
+
+# Number of lines in the tracked "generated" file.
+gen_lines() {              # gen_lines <project_dir>
+    wc -l < "$1/src/gen.txt" | tr -d ' '
+}
+
+test_git_pull_on_main_failure_is_only_a_warning() {
+    # A diverged checkout (a local commit and a new upstream commit) is behind
+    # its upstream, so it is reset and pulled. pull.ff=only makes that pull
+    # fail; the failure must stay a warning and the run must go on.
+    local p="$WORK/pull_main"
+    make_remote_project "$p"
+    git -C "$p" config pull.ff only
+    echo local > "$p/local.txt"
+    git -C "$p" add local.txt
+    git -C "$p" commit -q -m "local only"
+    push_upstream_file "$p" from-upstream.txt
     run_runner "$p"
     local out; out="$(plain_output "$p")"
+    assert_eq "runner exits 0" "$RC" "0"
+    assert_contains "a diverged checkout is not on the latest commit" "$out" "has commits that"
     assert_contains "pull is attempted on main" "$out" "running git pull"
-    assert_contains "failed pull (no remote) is a warning" "$out" "git pull failed"
-    assert_eq "build still runs after a failed pull" "$(calls_log "$p/src")" "./build.sh --target a"
+    assert_contains "failed pull is a warning" "$out" "git pull failed"
+    assert_eq "the run still happens after a failed pull" "$(gen_lines "$p")" "1"
 }
 
 test_git_pull_skipped_on_feature_branch() {
+    # Behind its upstream on a branch other than main/master: the checkout is
+    # reset (as it always was), but the pull is skipped, so it stays behind.
     local p="$WORK/pull_feature"
-    make_project "$p"
-    git -C "$p" checkout -q -b feature
-    record_script "$p/src/build.sh"
-    write_file "$p/assignment_config.yaml" <<'YAML'
-folder: src
-build:
-  - {target: a}
-YAML
+    make_remote_project "$p"
+    git -C "$p" checkout -q -b feature origin/main
+    push_upstream_file "$p" from-upstream.txt
     run_runner "$p"
     local out; out="$(plain_output "$p")"
     assert_contains "pull skipped on a feature branch" "$out" "skipping git pull"
     assert_not_contains "no pull attempted on a feature branch" "$out" "running git pull"
+    assert_contains "a feature branch that is behind is still reset" "$out" "HEAD is now at"
+    assert_true "the upstream file did not arrive" test ! -f "$p/from-upstream.txt"
+}
+
+test_git_up_to_date_keeps_generated_files() {
+    local p="$WORK/git_current"
+    make_remote_project "$p"
+    run_runner "$p"
+    assert_eq "first run generated one line" "$(gen_lines "$p")" "1"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_eq "second run kept the first run's artifact" "$(gen_lines "$p")" "2"
+    assert_contains "a hand edit to a tracked file survived" "$(cat "$p/notes.txt")" "local edit"
+    assert_contains "log says it is on the latest commit" "$out" "is the latest commit of origin/main"
+    assert_not_contains "no reset" "$out" "HEAD is now at"
+    assert_not_contains "no pull" "$out" "running git pull"
+    run_runner "$p"
+    assert_eq "a third run keeps accumulating" "$(gen_lines "$p")" "3"
+}
+
+test_git_behind_is_reset_and_pulled() {
+    local p="$WORK/git_behind"
+    make_remote_project "$p"
+    run_runner "$p"
+    echo "local edit" >> "$p/notes.txt"
+    push_upstream_file "$p" from-upstream.txt
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "log says it is not on the latest commit" "$out" "Not on the latest commit of"
+    assert_contains "the reset ran" "$out" "HEAD is now at"
+    assert_eq "the tracked edit was discarded by the reset" "$(cat "$p/notes.txt")" "v1"
+    assert_eq "the old artifact was discarded (only this run's line)" "$(gen_lines "$p")" "1"
+    assert_true "the pull brought in the upstream file" test -f "$p/from-upstream.txt"
+    run_runner "$p"
+    assert_eq "the next run is up to date, so it keeps its artifact" "$(gen_lines "$p")" "2"
+    assert_not_contains "and does not reset again" "$(plain_output "$p")" "HEAD is now at"
+}
+
+test_git_ahead_of_upstream_is_not_reset() {
+    # Unpushed local commits: the checkout already has everything upstream has.
+    local p="$WORK/git_ahead"
+    make_remote_project "$p"
+    echo "local commit" > "$p/local.txt"
+    git -C "$p" add local.txt
+    git -C "$p" commit -q -m "local only"
+    run_runner "$p"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "log says it is ahead and has the latest" "$out" \
+        "is ahead of origin/main and already has its latest commit"
+    assert_eq "artifact kept" "$(gen_lines "$p")" "2"
+    assert_contains "hand edit kept" "$(cat "$p/notes.txt")" "local edit"
+    assert_not_contains "no reset" "$out" "HEAD is now at"
+}
+
+test_git_no_upstream_is_left_alone() {
+    local p="$WORK/git_no_upstream"
+    make_remote_project "$p"
+    git -C "$p" branch -q --unset-upstream
+    run_runner "$p"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "warns that it could not tell" "$out" "Could not tell whether"
+    assert_contains "says why" "$out" "no upstream to compare with"
+    assert_eq "artifact kept" "$(gen_lines "$p")" "2"
+    assert_contains "hand edit kept" "$(cat "$p/notes.txt")" "local edit"
+    assert_not_contains "no reset" "$out" "HEAD is now at"
+    assert_not_contains "no failing pull attempted" "$out" "git pull failed"
+    assert_contains "the run still happens" "$out" "RUN completed successfully"
+}
+
+test_git_unreachable_remote_is_left_alone() {
+    local p="$WORK/git_offline"
+    make_remote_project "$p"
+    run_runner "$p"
+    git -C "$p" remote set-url origin "$WORK/remotes/does-not-exist.git"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "warns that it could not tell" "$out" "Could not tell whether"
+    assert_contains "names the fetch failure" "$out" "git fetch failed"
+    assert_eq "artifact kept" "$(gen_lines "$p")" "2"
+    assert_contains "hand edit kept" "$(cat "$p/notes.txt")" "local edit"
+    assert_not_contains "no reset" "$out" "HEAD is now at"
+}
+
+test_git_detached_head_is_left_alone() {
+    local p="$WORK/git_detached"
+    make_remote_project "$p"
+    git -C "$p" checkout -q --detach
+    run_runner "$p"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "could not tell" "$out" "Could not tell whether"
+    assert_not_contains "no reset" "$out" "HEAD is now at"
+    assert_eq "artifact kept" "$(gen_lines "$p")" "2"
+}
+
+test_git_feature_branch_up_to_date_is_left_alone() {
+    local p="$WORK/git_feature_current"
+    make_remote_project "$p"
+    git -C "$p" checkout -q -b feature origin/main
+    run_runner "$p"
+    echo "local edit" >> "$p/notes.txt"
+    run_runner "$p"
+    assert_not_contains "no reset" "$(plain_output "$p")" "HEAD is now at"
+    assert_eq "artifact kept" "$(gen_lines "$p")" "2"
+}
+
+test_git_collection_judges_each_project() {
+    local c="$WORK/git_collection"
+    mkdir -p "$c"
+    make_remote_project "$c/fresh"
+    make_remote_project "$c/stale"
+    run_runner "$c/fresh"
+    run_runner "$c/stale"                        # one run each, so both have an artifact
+    echo "local edit" >> "$c/fresh/notes.txt"
+    echo "local edit" >> "$c/stale/notes.txt"
+    push_upstream_file "$c/stale" from-upstream.txt
+    run_runner "$c"
+    assert_eq "collection run exits 0" "$RC" "0"
+    assert_eq "up-to-date project kept its artifact" "$(gen_lines "$c/fresh")" "2"
+    assert_contains "up-to-date project kept its edit" "$(cat "$c/fresh/notes.txt")" "local edit"
+    assert_eq "stale project was reset (only this run's line)" "$(gen_lines "$c/stale")" "1"
+    assert_eq "stale project's edit was discarded" "$(cat "$c/stale/notes.txt")" "v1"
+    assert_true "stale project was updated" test -f "$c/stale/from-upstream.txt"
+    assert_contains "both projects ran" "$(cat "$c/assignments_results.txt")" \
+        "fresh | config: yes | build: none | run: OK (1/1)"
+    assert_contains "both projects ran (stale)" "$(cat "$c/assignments_results.txt")" \
+        "stale | config: yes | build: none | run: OK (1/1)"
+}
+
+test_git_local_only_repository_has_nothing_to_compare() {
+    # A plain local repository (the common case in these tests): no upstream.
+    local p="$WORK/git_local_only"
+    make_project "$p"
+    record_script "$p/src/build.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+folder: src
+build:
+  - {target: a}
+YAML
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    assert_contains "says it could not tell" "$out" "Could not tell whether 'main'"
+    assert_not_contains "attempts no pull on main without an upstream" "$out" "running git pull"
+    assert_eq "the build still runs" "$(calls_log "$p/src")" "./build.sh --target a"
 }
 
 test_project_dir_argument() {
@@ -950,6 +1163,431 @@ test_example_multi_module() {
 }
 
 # ----------------------------------------------------------------------------
+# Tests: environment variables (env: required / default / override), at the
+# top-level, module and configuration levels
+# ----------------------------------------------------------------------------
+
+# Logs its label, arguments and what it sees of ENVT_A..ENVT_D to calls.log.
+# Values are written with %q so unusual ones are unambiguous.
+env_probe_script() {       # env_probe_script <path>
+    write_script "$1" <<'SH'
+#!/usr/bin/env bash
+{
+    printf '%s' "$(basename "$0")[$*]"
+    for v in ENVT_A ENVT_B ENVT_C ENVT_D; do
+        if [ -n "${!v+x}" ]; then printf ' %s=%q' "$v" "${!v}"; else printf ' %s=<unset>' "$v"; fi
+    done
+    echo
+} >> calls.log
+SH
+}
+
+# True if the call <label> (e.g. 'run.sh[one]') logged <token> (e.g. 'ENVT_A=x').
+env_saw() {                # env_saw <dir_with_calls.log> <label> <token>
+    local line
+    line="$(grep -F -- "$2 " "$1/calls.log" 2>/dev/null | head -1)"
+    [[ " $line " == *" $3 "* ]]
+}
+
+# Variables exported for the next runner call; clear_env removes them again.
+ENV_SET=()
+set_env() {                # set_env NAME=value ...
+    local kv
+    for kv in "$@"; do
+        export "$kv"
+        ENV_SET+=("${kv%%=*}")
+    done
+}
+clear_env() {
+    local name
+    for name in "${ENV_SET[@]}"; do unset "$name"; done
+    ENV_SET=()
+}
+
+# printf %q as bash writes it (the probe scripts are bash), whatever shell the
+# suite itself runs under.
+bash_q() {                 # bash_q <value>
+    "$RUNNER_BASH" -c 'printf "%q" "$1"' _ "$1"
+}
+
+test_env_override_is_temporary() {
+    local p="$WORK/env_override"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [one]
+        env: {override: {ENVT_A: x}}
+      - args: [two]
+YAML
+    run_runner "$p"
+    assert_true "configuration 1 sees the override" env_saw "$p/src" 'run.sh[one]' 'ENVT_A=x'
+    assert_true "configuration 2 does not" env_saw "$p/src" 'run.sh[two]' 'ENVT_A=<unset>'
+    assert_not_contains "env is not turned into a --env flag" "$(calls_log "$p/src")" "--env"
+}
+
+test_env_override_replaces_existing_and_restores() {
+    local p="$WORK/env_override_existing"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [one]
+        env: {override: {ENVT_A: new}}
+      - args: [two]
+YAML
+    set_env ENVT_A=orig
+    run_runner "$p"
+    clear_env
+    assert_true "configuration 1 sees the override" env_saw "$p/src" 'run.sh[one]' 'ENVT_A=new'
+    assert_true "configuration 2 sees the original value again" env_saw "$p/src" 'run.sh[two]' 'ENVT_A=orig'
+    assert_contains "the log says ENVT_A was overridden" "$(plain_output "$p")" "overridden for this run: ENVT_A"
+}
+
+test_env_default_applies_only_when_unset() {
+    local p="$WORK/env_default"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {default: {ENVT_A: dflt, ENVT_B: dflt, ENVT_C: dflt}}
+YAML
+    set_env ENVT_B=mine ENVT_C=
+    run_runner "$p"
+    clear_env
+    local out; out="$(plain_output "$p")"
+    assert_true "an unset variable gets the default" env_saw "$p/src" 'run.sh[x]' 'ENVT_A=dflt'
+    assert_true "a set variable keeps its own value" env_saw "$p/src" 'run.sh[x]' 'ENVT_B=mine'
+    assert_true "a set-but-empty variable stays empty" env_saw "$p/src" 'run.sh[x]' "ENVT_C=''"
+    assert_contains "the log says which default applied" "$out" "default applied: ENVT_A"
+    assert_contains "the log says which were kept" "$out" "already set, default not used: ENVT_B, ENVT_C"
+}
+
+test_env_required_present_runs_and_is_never_logged() {
+    local p="$WORK/env_required_ok"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {required: [ENVT_A]}
+YAML
+    set_env ENVT_A=topsecret-xyz
+    run_runner "$p"
+    clear_env
+    assert_true "the script received the variable" env_saw "$p/src" 'run.sh[x]' 'ENVT_A=topsecret-xyz'
+    assert_contains "the log names it as found" "$(plain_output "$p")" "required, found: ENVT_A"
+    assert_not_contains "the value is not in the log file" "$(plain_output "$p")" "topsecret-xyz"
+    assert_not_contains "the value is not on the screen" "$OUT" "topsecret-xyz"
+}
+
+test_env_required_missing_fails_only_that_configuration() {
+    local p="$WORK/env_required_missing"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [first]
+      - args: [needs]
+        env: {required: [ENVT_A, ENVT_B]}
+      - args: [last]
+YAML
+    run_runner "$p"
+    local out; out="$(plain_output "$p")"
+    local calls; calls="$(calls_log "$p/src")"
+    assert_contains "the configuration before still ran" "$calls" "run.sh[first] "
+    assert_contains "the configuration after still ran" "$calls" "run.sh[last] "
+    assert_not_contains "the failing configuration did not execute" "$calls" "run.sh[needs]"
+    assert_contains "the error names every missing variable" "$out" "not set (or empty): ENVT_A, ENVT_B"
+    assert_eq "it counts as failed: 2 of 3 passed" \
+        "$(status_val "$p" RUN_PASSED)/$(status_val "$p" RUN_TOTAL)" "2/3"
+    assert_contains "the summary says 2/3" "$out" "RUN summary: 2/3 configurations succeeded"
+}
+
+test_env_required_empty_counts_as_missing() {
+    local p="$WORK/env_required_empty"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {required: ENVT_A}
+YAML
+    set_env ENVT_A=
+    run_runner "$p"
+    clear_env
+    assert_eq "not executed" "$(calls_log "$p/src")" ""
+    assert_contains "the variable is reported" "$(plain_output "$p")" "not set (or empty): ENVT_A"
+}
+
+test_env_required_is_judged_on_the_environment_not_shell_variables() {
+    # With -m, the runner has a shell variable MODULE that it never exports.
+    # It must not satisfy "required: [MODULE]".
+    local p="$WORK/env_shell_vars"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {required: [MODULE]}
+YAML
+    run_runner "$p" -m current
+    assert_eq "MODULE is not considered provided, so nothing ran" "$(calls_log "$p/src")" ""
+    assert_contains "and it is reported missing" "$(plain_output "$p")" "not set (or empty): MODULE"
+}
+
+test_env_levels_merge_by_specificity() {
+    local p="$WORK/env_levels"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+env:                                  # top level, shared by every module
+  default: {ENVT_A: top, ENVT_B: top}
+modules:
+  - name: current
+    folder: src
+    env:
+      default: {ENVT_A: mod}           # beats the top-level default
+    run:
+      - args: [first]
+      - args: [second]
+        env: {override: {ENVT_A: cfg}} # beats the module level
+      - args: [third]
+        env: {default: {ENVT_D: from-cfg}}
+YAML
+    run_runner "$p"
+    assert_true "module beats top level" env_saw "$p/src" 'run.sh[first]' 'ENVT_A=mod'
+    assert_true "top level still supplies the rest" env_saw "$p/src" 'run.sh[first]' 'ENVT_B=top'
+    assert_true "configuration beats module" env_saw "$p/src" 'run.sh[second]' 'ENVT_A=cfg'
+    assert_true "a configuration adds its own variable" env_saw "$p/src" 'run.sh[third]' 'ENVT_D=from-cfg'
+    assert_true "and still inherits the others" env_saw "$p/src" 'run.sh[third]' 'ENVT_A=mod'
+}
+
+test_env_more_specific_entry_replaces_the_mode() {
+    local p="$WORK/env_waive"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+env:
+  required: [ENVT_A]
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [strict]
+      - args: [waived]
+        env: {default: {ENVT_A: fallback}}
+YAML
+    run_runner "$p"
+    assert_not_contains "an inherited required variable fails when absent" \
+        "$(calls_log "$p/src")" "run.sh[strict]"
+    assert_true "a configuration-level default waives it" \
+        env_saw "$p/src" 'run.sh[waived]' 'ENVT_A=fallback'
+}
+
+test_env_module_scope() {
+    local p="$WORK/env_module_scope"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [cur]
+  - name: tools
+    folder: src
+    env: {override: {ENVT_A: tools-only}}
+    run:
+      - args: [tl]
+YAML
+    run_runner "$p"
+    assert_true "the default module does not get the other module's env" \
+        env_saw "$p/src" 'run.sh[cur]' 'ENVT_A=<unset>'
+    rm -f "$p/src/calls.log"
+    run_runner "$p" -m tools
+    assert_true "-m tools gets its own module's env" env_saw "$p/src" 'run.sh[tl]' 'ENVT_A=tools-only'
+}
+
+test_env_values_arrive_verbatim() {
+    local p="$WORK/env_values"
+    make_project "$p"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env:
+          override:
+            ENVT_A: 'a "b" $HOME ''c'' = d'
+            ENVT_B: "line1\nline2"
+            ENVT_C: null
+            ENVT_D: true
+YAML
+    run_runner "$p"
+    assert_true "quotes, \$HOME and = are not interpreted" \
+        env_saw "$p/src" 'run.sh[x]' "ENVT_A=$(bash_q 'a "b" $HOME '"'"'c'"'"' = d')"
+    assert_true "a newline survives" \
+        env_saw "$p/src" 'run.sh[x]' "ENVT_B=$(bash_q $'line1\nline2')"
+    assert_true "null becomes an empty value" env_saw "$p/src" 'run.sh[x]' "ENVT_C=''"
+    assert_true "true is written in lowercase" env_saw "$p/src" 'run.sh[x]' 'ENVT_D=true'
+}
+
+test_env_applies_to_build_and_run_independently() {
+    local p="$WORK/env_build_run"
+    make_project "$p"
+    env_probe_script "$p/src/build.sh"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    build:
+      - args: [b]
+        env: {override: {ENVT_A: for-build}}
+    run:
+      - args: [r]
+YAML
+    run_runner "$p"
+    assert_true "build sees its own variable" env_saw "$p/src" 'build.sh[b]' 'ENVT_A=for-build'
+    assert_true "run does not" env_saw "$p/src" 'run.sh[r]' 'ENVT_A=<unset>'
+}
+
+test_env_invalid_block_in_configuration_skips_only_that_section() {
+    local p="$WORK/env_bad_config"
+    make_project "$p"
+    env_probe_script "$p/src/build.sh"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    build:
+      - args: [b]
+    run:
+      - args: [r]
+        env: {defaults: {ENVT_A: 1}}
+YAML
+    run_runner "$p"
+    local calls; calls="$(calls_log "$p/src")"
+    assert_contains "the build section still ran" "$calls" "build.sh[b] "
+    assert_not_contains "the run section did not" "$calls" "run.sh[r]"
+    assert_contains "the typo is named" "$(plain_output "$p")" "unknown key(s): defaults"
+}
+
+test_env_invalid_module_block_stops_both_sections() {
+    local p="$WORK/env_bad_module"
+    make_project "$p"
+    env_probe_script "$p/src/build.sh"
+    env_probe_script "$p/src/run.sh"
+    write_file "$p/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    env: {required: 5}
+    build:
+      - args: [b]
+    run:
+      - args: [r]
+YAML
+    run_runner "$p"
+    assert_eq "nothing ran" "$(calls_log "$p/src")" ""
+    assert_contains "the error says what is wrong" "$(plain_output "$p")" \
+        "'required' must be a list of variable names"
+}
+
+test_env_collection_mode_judges_each_project_on_the_inherited_environment() {
+    local c="$WORK/env_collection"
+    mkdir -p "$c"
+    local proj
+    for proj in p1 p2; do
+        make_project "$c/$proj"
+        env_probe_script "$c/$proj/src/run.sh"
+    done
+    write_file "$c/p1/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {required: [ENVT_A]}
+YAML
+    write_file "$c/p2/assignment_config.yaml" <<'YAML'
+modules:
+  - name: current
+    folder: src
+    run:
+      - args: [x]
+        env: {required: [ENVT_B]}
+YAML
+    set_env ENVT_A=1
+    run_runner "$c"
+    clear_env
+    assert_contains "p1 (variable provided) is OK" "$(cat "$c/assignments_results.txt")" \
+        "p1 | config: yes | build: none | run: OK (1/1)"
+    assert_contains "p2 (variable missing) FAILED" "$(cat "$c/assignments_results.txt")" \
+        "p2 | config: yes | build: none | run: FAILED (0/1)"
+}
+
+# Writes <yaml> (with \n escapes) to a file and checks yaml_helper.py exits 2.
+assert_env_rejected() {    # assert_env_rejected <description> <yaml>
+    local f="$WORK/env_reject.yaml"
+    printf '%b\n' "$2" > "$f"
+    helper_out "$f" run --count
+    assert_eq "$1" "$HELPER_RC" "2"
+}
+
+test_helper_env_index_and_validation() {
+    local d="$WORK/helper_env"
+    mkdir -p "$d"
+    write_file "$d/c.yaml" <<'YAML'
+env: {required: [ENVT_R]}
+run:
+  - args: [x]
+    env: {override: {ENVT_O: v}}
+YAML
+    assert_eq "--env-index prints MODE NAME VALUE triples, shared entries first" \
+        "$("${HELPER_PY[@]}" "$HELPER" "$d/c.yaml" run --env-index 0 | tr '\0' '|')" \
+        "required|ENVT_R||override|ENVT_O|v|"
+    helper_out "$d/c.yaml" run --env-index 5
+    assert_eq "out-of-range --env-index exits 2" "$HELPER_RC" "2"
+    helper_out "$d/c.yaml" run --env-index
+    assert_eq "--env-index without a value exits 1" "$HELPER_RC" "1"
+
+    assert_env_rejected "unknown key inside env (typo)" 'run:\n  - env: {defaults: {A: 1}}'
+    assert_env_rejected "invalid variable name" 'run:\n  - env: {override: {"1BAD": x}}'
+    assert_env_rejected "one name under two modes" 'run:\n  - env: {required: [A], default: {A: 1}}'
+    assert_env_rejected "one name listed twice" 'run:\n  - env: {required: [A, A]}'
+    assert_env_rejected "list as a value" 'run:\n  - env: {override: {A: [1, 2]}}'
+    assert_env_rejected "env that is not a mapping" 'run:\n  - env: [A]'
+    assert_env_rejected "invalid top-level env" 'env: {required: 5}\nrun:\n  - args: [x]'
+}
+
+# ----------------------------------------------------------------------------
 # Tests: per-project time limit in collection runs (-t / --timeout)
 # ----------------------------------------------------------------------------
 
@@ -1079,6 +1717,15 @@ TESTS=(
     test_missing_config_is_a_warning
     test_git_pull_on_main_failure_is_only_a_warning
     test_git_pull_skipped_on_feature_branch
+    test_git_up_to_date_keeps_generated_files
+    test_git_behind_is_reset_and_pulled
+    test_git_ahead_of_upstream_is_not_reset
+    test_git_no_upstream_is_left_alone
+    test_git_unreachable_remote_is_left_alone
+    test_git_detached_head_is_left_alone
+    test_git_feature_branch_up_to_date_is_left_alone
+    test_git_collection_judges_each_project
+    test_git_local_only_repository_has_nothing_to_compare
     test_project_dir_argument
     test_stdin_dict_form
     test_stdin_with_args_list_form
@@ -1106,6 +1753,22 @@ TESTS=(
     test_collection_forwards_module_flag
     test_helper_module_queries
     test_example_multi_module
+    test_env_override_is_temporary
+    test_env_override_replaces_existing_and_restores
+    test_env_default_applies_only_when_unset
+    test_env_required_present_runs_and_is_never_logged
+    test_env_required_missing_fails_only_that_configuration
+    test_env_required_empty_counts_as_missing
+    test_env_required_is_judged_on_the_environment_not_shell_variables
+    test_env_levels_merge_by_specificity
+    test_env_more_specific_entry_replaces_the_mode
+    test_env_module_scope
+    test_env_values_arrive_verbatim
+    test_env_applies_to_build_and_run_independently
+    test_env_invalid_block_in_configuration_skips_only_that_section
+    test_env_invalid_module_block_stops_both_sections
+    test_env_collection_mode_judges_each_project_on_the_inherited_environment
+    test_helper_env_index_and_validation
     test_timeout_option_and_defaults
     test_timeout_ignored_with_warning_for_single_project
     test_timeout_stops_hung_project_and_continues
