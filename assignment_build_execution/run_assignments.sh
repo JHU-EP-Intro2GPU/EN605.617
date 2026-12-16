@@ -23,7 +23,10 @@
 #
 #   - If run inside a git project (a directory containing .git), it will:
 #       1. choose the configuration to use (see "modules" in the README)
-#       2. git reset --hard && git pull (only if currently on main/master)
+#       2. git update check: fetch, and only if the branch's upstream has
+#          commits this checkout lacks, git reset --hard and (on main/master)
+#          git pull. A checkout already on the latest commit is left alone, so
+#          the script can be re-run without losing generated files.
 #       3. run build.sh (if a "build" section exists in the configuration)
 #       4. run run.sh   (if a "run" section exists in the configuration)
 #     ...using the folder / flags / stdin described in the configuration,
@@ -141,9 +144,65 @@ EOF
 }
 
 # ----------------------------------------------------------------------------
-# git reset --hard && git pull — pull only if currently on main/master
+# Git update: reset and pull only when the checkout is behind its upstream
 # ----------------------------------------------------------------------------
 
+# Decides whether this checkout needs updating, WITHOUT touching the working
+# tree (git fetch only updates remote-tracking refs). Sets:
+#   GIT_STATE       current - HEAD already has the latest commit of its
+#                             upstream branch (equal to it, or ahead of it)
+#                   stale   - the upstream branch has commits HEAD lacks
+#                             (behind it, or diverged from it)
+#                   unknown - cannot tell: no upstream, the fetch failed, or
+#                             the comparison failed
+#   GIT_STATE_NOTE  a short reason, for the log
+check_git_state() {
+    GIT_STATE="unknown"
+    GIT_STATE_NOTE=""
+
+    local upstream fetch_out head_short
+    upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)" || {
+        GIT_STATE_NOTE="the branch has no upstream to compare with"
+        return
+    }
+
+    if ! fetch_out="$(git fetch 2>&1)"; then
+        GIT_STATE_NOTE="git fetch failed: ${fetch_out}"
+        return
+    fi
+
+    if ! git rev-parse --verify -q "${upstream}^{commit}" >/dev/null 2>&1; then
+        GIT_STATE_NOTE="upstream '${upstream}' was not found after fetching"
+        return
+    fi
+
+    head_short="$(git rev-parse --short HEAD 2>/dev/null)"
+    git merge-base --is-ancestor "$upstream" HEAD 2>/dev/null
+    case $? in
+        0)
+            GIT_STATE="current"
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${upstream}^{commit}")" ]; then
+                GIT_STATE_NOTE="${head_short} is the latest commit of ${upstream}"
+            else
+                GIT_STATE_NOTE="${head_short} is ahead of ${upstream} and already has its latest commit"
+            fi
+            ;;
+        1)
+            GIT_STATE="stale"
+            GIT_STATE_NOTE="${upstream} has commits that ${head_short} does not have"
+            ;;
+        *)
+            GIT_STATE_NOTE="could not compare ${head_short} with ${upstream}"
+            ;;
+    esac
+}
+
+# Only a checkout that is positively known to be behind its upstream is reset.
+# git reset --hard throws away uncommitted changes to tracked files, which
+# includes anything a previous build or run generated there, so a checkout that
+# is already on the latest commit (or whose state can't be determined) is left
+# exactly as it is, and the script can be run again safely. Pull only happens on
+# main/master, after the reset.
 do_git_reset_pull() {
     if [ ! -d .git ]; then
         return
@@ -151,6 +210,20 @@ do_git_reset_pull() {
 
     local branch
     branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+
+    check_git_state
+    case "$GIT_STATE" in
+        current)
+            log_success "On the latest commit of '${branch:-unknown}' (${GIT_STATE_NOTE}) — skipping git reset --hard and git pull, so generated files are kept."
+            return
+            ;;
+        unknown)
+            log_warn "Could not tell whether '${branch:-unknown}' is on its latest commit (${GIT_STATE_NOTE}) — skipping git reset --hard and git pull, so generated files are kept."
+            return
+            ;;
+    esac
+
+    log_info "Not on the latest commit of '${branch:-unknown}' (${GIT_STATE_NOTE}) — resetting the working tree to update it."
     local reset_hard
     reset_hard="$(git reset --hard)"
     log "$reset_hard"
